@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+launch/
+*.command
+.DS_Store
+# runtime state lives in ~/.agentbus, never in the repo
