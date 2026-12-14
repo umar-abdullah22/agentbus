@@ -50,6 +50,15 @@ MSG_TTL = 3600              # delivered (read) messages pruned after this long
 GONE_TTL = 86400            # agents unseen this long are pruned from the registry
 LAUNCH_TTL = 86400          # launch .command scripts cleaned up after this long
 PRUNE_EVERY = 30            # at most one prune sweep per this many seconds
+
+# When the Vochestra app is running a build that supports bus-spawned cards, it
+# advertises a `.ready` marker in this inbox. We then drop spawn requests here so
+# the agent opens as a real card in the active workspace, instead of a detached
+# Terminal window. Falls back to a Terminal window when the marker is absent.
+VOCHESTRA_INBOX = (
+    Path.home() / "Library" / "Application Support" / "Vochestra" / "AgentbusInbox"
+)
+VOCHESTRA_RESULT_WAIT = 8.0  # seconds to await the card-created confirmation
 PROTO = 1
 import signal  # noqa: E402  (used by kill)
 
@@ -214,6 +223,53 @@ def launch_terminal(name, workspace, argv, env, backend="terminal"):
     # default: macOS Terminal.app
     subprocess.run(["open", "-a", "Terminal", str(script)], check=True)
     return f"Terminal window ({script.name})"
+
+
+def _vochestra_ready():
+    """True when a running Vochestra build can turn a spawn into a real card."""
+    try:
+        return (VOCHESTRA_INBOX / ".ready").exists()
+    except OSError:
+        return False
+
+
+def launch_vochestra(name, item, seed, env):
+    """Hand a spawn to Vochestra so it opens as a card in the active workspace.
+
+    We write the request atomically (tmp then rename) and wait briefly for
+    Vochestra to confirm the card (or report why it couldn't). The agent inside
+    the card registers itself on the bus under `name` via the launch wrapper
+    Vochestra runs, so name-targeted send/kill reach exactly that card."""
+    VOCHESTRA_INBOX.mkdir(parents=True, exist_ok=True)
+    req_id = uuid.uuid4().hex
+    req = {
+        "schema": 1, "id": req_id,
+        "provider": item["provider"], "model": item.get("model") or "",
+        "effort": item.get("effort") or "", "title": name, "busName": name,
+        "prompt": seed, "workspace": item.get("workspace") or "",
+        "agentbusHome": str(HOME), "peers": env.get("AGENTBUS_PEERS", ""),
+    }
+    tmp = VOCHESTRA_INBOX / f"{req_id}.json.tmp"
+    tmp.write_text(json.dumps(req))
+    tmp.rename(VOCHESTRA_INBOX / f"{req_id}.json")
+    result = VOCHESTRA_INBOX / f"{req_id}.result.json"
+    deadline = time.time() + VOCHESTRA_RESULT_WAIT
+    while time.time() < deadline:
+        if result.exists():
+            try:
+                res = json.loads(result.read_text())
+            except (OSError, ValueError):
+                res = {}
+            try:
+                result.unlink()
+            except OSError:
+                pass
+            if res.get("status") == "created":
+                tid = res.get("terminalId")
+                return f"Vochestra card '{name}'" + (f" [{tid}]" if tid else "")
+            return f"Vochestra declined '{name}': {res.get('error', 'unknown error')}"
+        time.sleep(0.2)
+    return f"Vochestra card '{name}' (requested; awaiting confirmation)"
 
 
 # ---------------------------------------------------------------------------
@@ -400,7 +456,7 @@ class Bus:
         workspace = str(Path(spec.get("workspace") or os.getcwd()).expanduser())
         prompt = spec.get("prompt") or ""
         count = max(1, int(spec.get("count", 1)))
-        backend = spec.get("backend", "terminal")
+        backend = spec.get("backend", "auto")
         background = bool(spec.get("background", False))
         names = list(spec.get("names") or [])
         items = []
@@ -431,14 +487,23 @@ class Bus:
             )
             argv = build_argv(it["provider"], it["model"], it["effort"],
                               it["workspace"], seed, it["background"])
+            # "auto" prefers a real Vochestra card when the app can serve one,
+            # and otherwise opens a terminal window.
+            backend = it["backend"]
+            if backend == "auto":
+                backend = "vochestra" if _vochestra_ready() else "terminal"
             rec = {"name": name, "provider": it["provider"], "model": it["model"],
                    "effort": it["effort"], "workspace": it["workspace"],
+                   "target": backend,
                    "command": " ".join(shlex.quote(a) for a in argv)}
             if execute:
                 env = {"AGENTBUS_NAME": name, "AGENTBUS_PROVIDER": it["provider"],
                        "AGENTBUS_MODEL": it["model"] or "", "AGENTBUS_EFFORT": it["effort"] or "",
                        "AGENTBUS_HOME": str(HOME), "AGENTBUS_PEERS": ",".join(peers)}
-                how = launch_terminal(name, it["workspace"], argv, env, it["backend"])
+                if backend == "vochestra":
+                    how = launch_vochestra(name, it, seed, env)
+                else:
+                    how = launch_terminal(name, it["workspace"], argv, env, backend)
                 self.db.execute(
                     """INSERT OR REPLACE INTO agents
                        (name,provider,model,effort,workspace,pid,started,last_seen,meta)
@@ -645,7 +710,9 @@ def main(argv=None):
     spa.add_argument("--prompt", default=None, help="initial task for the spawned agent")
     spa.add_argument("--count", type=int, default=1)
     spa.add_argument("--names", default=None, help="comma-separated names")
-    spa.add_argument("--backend", default="terminal", help="terminal|iterm|tmux")
+    spa.add_argument("--backend", default="auto",
+                     help="auto|vochestra|terminal|iterm|tmux "
+                          "(auto: a Vochestra card when the app is running, else a Terminal window)")
     spa.add_argument("--background", action="store_true")
     spa.add_argument("--execute", action="store_true",
                      help="actually launch (without this, prints the plan only)")
@@ -658,7 +725,8 @@ def main(argv=None):
                                     '"effort":"max","count":1}]\'  (or a path to a .json file)')
     spb.add_argument("--workspace", default=None, help="default workspace for specs that omit one")
     spb.add_argument("--prompt", default=None, help="default prompt for specs that omit one")
-    spb.add_argument("--backend", default="terminal")
+    spb.add_argument("--backend", default="auto",
+                     help="auto|vochestra|terminal|iterm|tmux")
     spb.add_argument("--execute", action="store_true")
     spb.add_argument("--name", default=None, help="my name (the requester)")
 
